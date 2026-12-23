@@ -1,0 +1,36 @@
+# Dependencies
+node_modules
+
+# Production build
+dist
+dist-ssr
+*.local
+
+# Environment variables (สำคัญมาก กันคีย์หลุดขึ้น GitHub)
+.env
+.env.*
+!.env.example
+
+# Vercel
+.vercel
+
+# ไฟล์สำรองข้อมูลคลังคำศัพท์ส่วนตัว (กันเผลอเซฟไว้ในโปรเจกต์)
+chinese-study-backup-*.json
+
+# Logs & Editor / OS files
+logs
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+.DS_Store
+Thumbs.db
+.vscode/*
+!.vscode/extensions.json
+.idea
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.sw?
