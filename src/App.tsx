@@ -28,7 +28,12 @@ import {
   X,
 } from 'lucide-react';
 import { auth, db, googleProvider } from './lib/firebase';
-import { normalizeLesson, normalizeQuiz, validateImportJson } from './lib/importer';
+import {
+  normalizeLesson,
+  normalizeQuiz,
+  sanitizeForFirestore,
+  validateImportJson,
+} from './lib/importer';
 import { getChineseVoices, speakChinese } from './lib/audio';
 import {
   collectAllMainWords,
@@ -305,7 +310,7 @@ export default function App() {
   }, [user]);
 
   const updatePrefs = async (patch: Partial<UserPreferences>) => {
-    const next = { ...prefs, ...patch };
+    const next = sanitizeForFirestore({ ...prefs, ...patch });
     setPrefs(next);
     if (!user) return;
     await setDoc(doc(db, 'users', user.uid, 'settings', 'preferences'), next, { merge: true });
@@ -313,7 +318,9 @@ export default function App() {
 
   const handleRateWordSrs = async (hanzi: string, rating: SrsRating) => {
     if (!user) return;
-    const nextRecord = computeNextWordProgress(hanzi, wordProgressMap[hanzi], rating);
+    const nextRecord = sanitizeForFirestore(
+      computeNextWordProgress(hanzi, wordProgressMap[hanzi], rating)
+    );
     await setDoc(doc(db, 'users', user.uid, 'word_progress', hanzi), nextRecord, { merge: true });
   };
 
@@ -321,15 +328,16 @@ export default function App() {
     if (!user) return;
     const existing = wordProgressMap[hanzi];
     const now = new Date().toISOString();
-    const record: WordProgress = {
+    const record: WordProgress = sanitizeForFirestore({
       hanzi,
       personal_note: (noteDrafts[hanzi] ?? '').trim(),
       srs_level: existing?.srs_level ?? 0,
       next_review_at: existing?.next_review_at ?? now,
       lapses: existing?.lapses ?? 0,
       review_count: existing?.review_count ?? 0,
+      ...(existing?.last_reviewed_at ? { last_reviewed_at: existing.last_reviewed_at } : {}),
       updated_at: now,
-    };
+    });
     await setDoc(doc(db, 'users', user.uid, 'word_progress', hanzi), record, { merge: true });
     setOpenNotes((p) => ({ ...p, [cardKey]: false }));
     setStatusBanner(`บันทึกโน้ต "${hanzi}" แล้ว`);
@@ -344,50 +352,57 @@ export default function App() {
       return;
     }
 
-    const payload = result.data;
-    if (payload.type === 'lesson') {
-      const existing = lessons.find((l) => l.lesson_id === payload.lesson_id);
-      if (existing) {
-        const ok = window.confirm(
-          `พบบทเรียนรหัส ${payload.lesson_id} อยู่แล้ว ต้องการเขียนทับหรือไม่? (โน้ตส่วนตัวและ SRS เดิมจะไม่หาย)`
-        );
-        if (!ok) return;
-        if (existing.homework_patch && !payload.homework_patch) {
-          payload.homework_patch = existing.homework_patch;
+    try {
+      const payload = result.data;
+      if (payload.type === 'lesson') {
+        const existing = lessons.find((l) => l.lesson_id === payload.lesson_id);
+        if (existing) {
+          const ok = window.confirm(
+            `พบบทเรียนรหัส ${payload.lesson_id} อยู่แล้ว ต้องการเขียนทับหรือไม่? (โน้ตส่วนตัวและ SRS เดิมจะไม่หาย)`
+          );
+          if (!ok) return;
+          if (existing.homework_patch && !payload.homework_patch) {
+            payload.homework_patch = existing.homework_patch;
+          }
         }
+        const cleanLesson = sanitizeForFirestore(payload);
+        await setDoc(doc(db, 'users', user.uid, 'lessons', cleanLesson.lesson_id), cleanLesson);
+        setSelectedLessonId(cleanLesson.lesson_id);
+        setActiveTab('learn');
+        setStatusBanner(`นำเข้าบทเรียน ${cleanLesson.lesson_id} สำเร็จ`);
+      } else if (payload.type === 'homework_patch') {
+        const target = lessons.find((l) => l.lesson_id === payload.lesson_id);
+        if (!target) {
+          setImportErrors([
+            `ไม่พบบทเรียนต้นทางรหัส "${payload.lesson_id}" กรุณานำเข้าบทเรียนของวันนั้นก่อน`,
+          ]);
+          return;
+        }
+        const updatedLesson = sanitizeForFirestore<LessonPayload>({
+          ...target,
+          homework_patch: {
+            patched_at: payload.patched_at,
+            ...(payload.weak_points_note ? { weak_points_note: payload.weak_points_note } : {}),
+            sentences: payload.sentences,
+          },
+        });
+        await setDoc(doc(db, 'users', user.uid, 'lessons', payload.lesson_id), updatedLesson);
+        setSelectedLessonId(payload.lesson_id);
+        setActiveTab('learn');
+        setStatusBanner(`เพิ่มประโยคการบ้านในบทเรียน ${payload.lesson_id} แล้ว`);
+      } else if (payload.type === 'weekly_quiz') {
+        const cleanQuiz = sanitizeForFirestore(payload);
+        await setDoc(doc(db, 'users', user.uid, 'quizzes', cleanQuiz.quiz_id), cleanQuiz);
+        setActiveTab('quiz');
+        setStatusBanner(`เปิดชุดข้อสอบวันศุกร์ ${cleanQuiz.quiz_id} พร้อมทำแล้ว`);
       }
-      await setDoc(doc(db, 'users', user.uid, 'lessons', payload.lesson_id), payload);
-      setSelectedLessonId(payload.lesson_id);
-      setActiveTab('learn');
-      setStatusBanner(`นำเข้าบทเรียน ${payload.lesson_id} สำเร็จ`);
-    } else if (payload.type === 'homework_patch') {
-      const target = lessons.find((l) => l.lesson_id === payload.lesson_id);
-      if (!target) {
-        setImportErrors([
-          `ไม่พบบทเรียนต้นทางรหัส "${payload.lesson_id}" กรุณานำเข้าบทเรียนของวันนั้นก่อน`,
-        ]);
-        return;
-      }
-      const updatedLesson: LessonPayload = {
-        ...target,
-        homework_patch: {
-          patched_at: payload.patched_at,
-          weak_points_note: payload.weak_points_note,
-          sentences: payload.sentences,
-        },
-      };
-      await setDoc(doc(db, 'users', user.uid, 'lessons', payload.lesson_id), updatedLesson);
-      setSelectedLessonId(payload.lesson_id);
-      setActiveTab('learn');
-      setStatusBanner(`เพิ่มประโยคการบ้านในบทเรียน ${payload.lesson_id} แล้ว`);
-    } else if (payload.type === 'weekly_quiz') {
-      await setDoc(doc(db, 'users', user.uid, 'quizzes', payload.quiz_id), payload);
-      setActiveTab('quiz');
-      setStatusBanner(`เปิดชุดข้อสอบวันศุกร์ ${payload.quiz_id} พร้อมทำแล้ว`);
-    }
 
-    setImportText('');
-    setShowImportModal(false);
+      setImportText('');
+      setShowImportModal(false);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'ไม่ทราบสาเหตุ';
+      setImportErrors([`บันทึกลงฐานข้อมูลไม่สำเร็จ: ${msg}`]);
+    }
   };
 
   const handleDeleteLesson = async (lessonId: string) => {
@@ -438,7 +453,10 @@ export default function App() {
       }
       const batch = writeBatch(db);
       if (parsed.preferences) {
-        batch.set(doc(db, 'users', user.uid, 'settings', 'preferences'), parsed.preferences);
+        batch.set(
+          doc(db, 'users', user.uid, 'settings', 'preferences'),
+          sanitizeForFirestore(parsed.preferences)
+        );
       }
       parsed.lessons.forEach((rawLesson) => {
         const l = normalizeLesson(rawLesson);
@@ -446,7 +464,10 @@ export default function App() {
       });
       (parsed.word_progress ?? []).forEach((wp) => {
         if (wp?.hanzi) {
-          batch.set(doc(db, 'users', user.uid, 'word_progress', wp.hanzi), wp);
+          batch.set(
+            doc(db, 'users', user.uid, 'word_progress', wp.hanzi),
+            sanitizeForFirestore(wp)
+          );
         }
       });
       (parsed.quizzes ?? []).forEach((rawQuiz) => {
@@ -557,7 +578,6 @@ export default function App() {
                 中
               </span>
 
-              {/* แถบสลับโหมด 3 หน้าสไตล์มินิมอล */}
               <nav className="flex items-center rounded-full border border-zinc-200/80 bg-zinc-100/80 p-0.5">
                 <button
                   type="button"
@@ -768,7 +788,6 @@ export default function App() {
             </div>
           </div>
 
-          {/* แถบตัวช่วยอ่านสำหรับจอมือถือและไอแพด */}
           <div className="no-scrollbar flex lg:hidden items-center gap-1.5 overflow-x-auto pb-2.5">
             <button
               type="button"
@@ -1294,7 +1313,6 @@ export default function App() {
                             </div>
                           )}
 
-                          {/* แถบประเมินความจำเข้าคิว SRS ท้ายการ์ดคำศัพท์ */}
                           <div className="flex flex-wrap items-center justify-between gap-2 border-t border-zinc-100 pt-4">
                             <span className="text-xs text-zinc-400">ประเมินความจำเข้าคิว SRS:</span>
                             <div className="flex flex-wrap items-center gap-1.5">

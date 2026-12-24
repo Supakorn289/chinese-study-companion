@@ -1,11 +1,36 @@
 import type {
+  ContrastWord,
   DeepDiveItem,
+  HomeworkPatchPayload,
+  HomeworkSentence,
   ImportPayload,
   LessonPayload,
   MainWord,
   TextUnit,
   WeeklyQuizPayload,
 } from '../types';
+
+/**
+ * ลบทุกฟิลด์ที่มีค่าเป็น undefined ออกจาก Object/Array แบบเจาะลึกทุกระดับชั้น
+ * ป้องกันไม่ให้ Firestore setDoc() โยน Error เรื่อง Unsupported field value: undefined
+ */
+export function sanitizeForFirestore<T>(value: T): T {
+  if (Array.isArray(value)) {
+    return value
+      .filter((item) => item !== undefined)
+      .map((item) => sanitizeForFirestore(item)) as unknown as T;
+  }
+  if (value !== null && typeof value === 'object') {
+    const cleaned: Record<string, unknown> = {};
+    for (const [key, val] of Object.entries(value as Record<string, unknown>)) {
+      if (val !== undefined) {
+        cleaned[key] = sanitizeForFirestore(val);
+      }
+    }
+    return cleaned as T;
+  }
+  return value;
+}
 
 export function cleanJsonInput(raw: string): string {
   let cleaned = raw.trim();
@@ -21,6 +46,42 @@ export function cleanJsonInput(raw: string): string {
 
 function asCleanString(val: unknown): string | undefined {
   return typeof val === 'string' && val.trim() ? val.trim() : undefined;
+}
+
+function normalizeTextUnit(raw: unknown): TextUnit {
+  const r = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
+  return {
+    hanzi:
+      asCleanString(r.hanzi) ??
+      asCleanString(r.chinese) ??
+      asCleanString(r.word) ??
+      '',
+    pinyin: asCleanString(r.pinyin) ?? '',
+    thai_reading:
+      asCleanString(r.thai_reading) ??
+      asCleanString(r.reading) ??
+      asCleanString(r.thai_phonetic) ??
+      '',
+    meaning:
+      asCleanString(r.meaning) ??
+      asCleanString(r.thai_meaning) ??
+      asCleanString(r.translation) ??
+      '',
+  };
+}
+
+function normalizeContrastWord(raw: unknown): ContrastWord {
+  const r = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
+  const base = normalizeTextUnit(r);
+  const diffNote = asCleanString(r.difference_note);
+  const note = asCleanString(r.note);
+
+  return sanitizeForFirestore({
+    ...base,
+    relation: asCleanString(r.relation) ?? 'related',
+    ...(diffNote ? { difference_note: diffNote } : {}),
+    ...(note ? { note } : {}),
+  });
 }
 
 export function normalizeDeepDiveList(raw: unknown): DeepDiveItem[] {
@@ -92,20 +153,66 @@ export function normalizeDeepDiveList(raw: unknown): DeepDiveItem[] {
         if (combined) example = combined;
       }
 
-      result.push({
-        category,
-        title,
-        hanzi,
-        pinyin,
-        thai_reading: thaiReading,
-        meaning: rawMeaning && rawMeaning !== explanation ? rawMeaning : undefined,
-        explanation,
-        example,
-      });
+      const meaning = rawMeaning && rawMeaning !== explanation ? rawMeaning : undefined;
+
+      result.push(
+        sanitizeForFirestore({
+          ...(category ? { category } : {}),
+          title,
+          ...(hanzi ? { hanzi } : {}),
+          ...(pinyin ? { pinyin } : {}),
+          ...(thaiReading ? { thai_reading: thaiReading } : {}),
+          ...(meaning ? { meaning } : {}),
+          explanation,
+          ...(example ? { example } : {}),
+        })
+      );
     }
   }
 
   return result;
+}
+
+export function normalizeHomeworkPatch(
+  raw: unknown,
+  fallbackLessonId = ''
+): HomeworkPatchPayload {
+  const obj = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
+  const today = new Date().toISOString().slice(0, 10);
+  const lessonId = asCleanString(obj.lesson_id) ?? (fallbackLessonId || today);
+  const patchedAt = asCleanString(obj.patched_at) ?? lessonId;
+  const weakPointsNote = asCleanString(obj.weak_points_note) ?? asCleanString(obj.note);
+
+  const rawSentences = Array.isArray(obj.sentences) ? obj.sentences : [];
+  const sentences: HomeworkSentence[] = rawSentences.map((item, idx) => {
+    const s = (item && typeof item === 'object' ? item : {}) as Record<string, unknown>;
+    const base = normalizeTextUnit(s);
+    const status: 'correct' | 'revised' = s.status === 'correct' ? 'correct' : 'revised';
+
+    return {
+      ...base,
+      sentence_id:
+        asCleanString(s.sentence_id) ?? `hw-${lessonId}-${String(idx + 1).padStart(2, '0')}`,
+      target_word: asCleanString(s.target_word) ?? asCleanString(s.word) ?? base.hanzi,
+      status,
+      user_original:
+        asCleanString(s.user_original) ?? asCleanString(s.original) ?? base.hanzi,
+      feedback:
+        asCleanString(s.feedback) ??
+        asCleanString(s.explanation) ??
+        asCleanString(s.comment) ??
+        '',
+    };
+  });
+
+  return sanitizeForFirestore({
+    schema_version: asCleanString(obj.schema_version) ?? '1.0',
+    type: 'homework_patch',
+    lesson_id: lessonId,
+    patched_at: patchedAt,
+    ...(weakPointsNote ? { weak_points_note: weakPointsNote } : {}),
+    sentences,
+  });
 }
 
 export function normalizeLesson(raw: unknown, fallbackId = ''): LessonPayload {
@@ -118,12 +225,40 @@ export function normalizeLesson(raw: unknown, fallbackId = ''): LessonPayload {
   const rawWords = Array.isArray(obj.main_words) ? obj.main_words : [];
   const mainWords: MainWord[] = rawWords.map((w) => {
     const wObj = (w && typeof w === 'object' ? w : {}) as Record<string, unknown>;
-    return {
-      ...(wObj as unknown as MainWord),
+    const base = normalizeTextUnit(wObj);
+    const wordId = asCleanString(wObj.word_id) ?? base.hanzi;
+    const tags = Array.isArray(wObj.tags)
+      ? wObj.tags.filter((t): t is string => typeof t === 'string' && t.trim().length > 0)
+      : [];
+    const contrasts = Array.isArray(wObj.contrasts)
+      ? wObj.contrasts.map((c) => normalizeContrastWord(c))
+      : [];
+    const examples = Array.isArray(wObj.examples)
+      ? wObj.examples.map((ex) => normalizeTextUnit(ex))
+      : [];
+    const extraVocab = Array.isArray(wObj.extra_vocab)
+      ? wObj.extra_vocab.map((ev) => normalizeTextUnit(ev))
+      : [];
+
+    const rawQa = (
+      wObj.qa_dialogue && typeof wObj.qa_dialogue === 'object' ? wObj.qa_dialogue : {}
+    ) as Record<string, unknown>;
+
+    return sanitizeForFirestore({
+      ...(wordId ? { word_id: wordId } : {}),
+      ...base,
+      tags,
+      contrasts,
+      examples,
+      qa_dialogue: {
+        question: normalizeTextUnit(rawQa.question),
+        answer: normalizeTextUnit(rawQa.answer),
+      },
+      extra_vocab: extraVocab,
       deep_dive: normalizeDeepDiveList(
         wObj.deep_dive ?? wObj.contextual_deep_dive ?? wObj.deep_dives
       ),
-    };
+    });
   });
 
   const lessonDeepDive = normalizeDeepDiveList(
@@ -131,23 +266,19 @@ export function normalizeLesson(raw: unknown, fallbackId = ''): LessonPayload {
   );
 
   const lessonId =
-    typeof obj.lesson_id === 'string' && obj.lesson_id.trim()
-      ? obj.lesson_id.trim()
-      : fallbackId || new Date().toISOString().slice(0, 10);
+    asCleanString(obj.lesson_id) ?? (fallbackId || new Date().toISOString().slice(0, 10));
 
   const dayLabel =
-    (typeof rawMeta.day_label === 'string' && rawMeta.day_label) ||
-    (typeof obj.day_label === 'string' && obj.day_label) ||
-    (typeof obj.day === 'string' && obj.day) ||
+    asCleanString(rawMeta.day_label) ??
+    asCleanString(obj.day_label) ??
+    asCleanString(obj.day) ??
     'บทเรียนประจำวัน';
 
-  const mode =
+  const mode: 'normal' | 'compact' =
     rawMeta.mode === 'compact' || obj.mode === 'compact' ? 'compact' : 'normal';
 
   const theme =
-    (typeof rawMeta.theme === 'string' && rawMeta.theme) ||
-    (typeof obj.theme === 'string' && obj.theme) ||
-    'บทเรียนภาษาจีน';
+    asCleanString(rawMeta.theme) ?? asCleanString(obj.theme) ?? 'บทเรียนภาษาจีน';
 
   const cumulativeWords =
     typeof rawMeta.cumulative_words === 'number'
@@ -161,9 +292,20 @@ export function normalizeLesson(raw: unknown, fallbackId = ''): LessonPayload {
       ? obj.homework_prompt
       : {}
   ) as Record<string, unknown>;
+  const promptInstruction = asCleanString(rawPrompt.instruction);
 
-  return {
-    schema_version: typeof obj.schema_version === 'string' ? obj.schema_version : '1.0',
+  let normalizedPatch: LessonPayload['homework_patch'] | undefined;
+  if (obj.homework_patch && typeof obj.homework_patch === 'object') {
+    const patchFull = normalizeHomeworkPatch(obj.homework_patch, lessonId);
+    normalizedPatch = {
+      patched_at: patchFull.patched_at,
+      ...(patchFull.weak_points_note ? { weak_points_note: patchFull.weak_points_note } : {}),
+      sentences: patchFull.sentences,
+    };
+  }
+
+  return sanitizeForFirestore({
+    schema_version: asCleanString(obj.schema_version) ?? '1.0',
     type: 'lesson',
     lesson_id: lessonId,
     meta: {
@@ -181,14 +323,10 @@ export function normalizeLesson(raw: unknown, fallbackId = ''): LessonPayload {
         typeof rawPrompt.total_sentences === 'number'
           ? rawPrompt.total_sentences
           : mainWords.length * 2,
-      instruction:
-        typeof rawPrompt.instruction === 'string' ? rawPrompt.instruction : undefined,
+      ...(promptInstruction ? { instruction: promptInstruction } : {}),
     },
-    homework_patch:
-      obj.homework_patch && typeof obj.homework_patch === 'object'
-        ? (obj.homework_patch as LessonPayload['homework_patch'])
-        : undefined,
-  };
+    ...(normalizedPatch ? { homework_patch: normalizedPatch } : {}),
+  });
 }
 
 export function normalizeQuiz(raw: unknown, fallbackId = ''): WeeklyQuizPayload {
@@ -224,15 +362,19 @@ export function normalizeQuiz(raw: unknown, fallbackId = ''): WeeklyQuizPayload 
 
   const part1 = rawPart1.map((item, idx) => {
     const q = (item && typeof item === 'object' ? item : {}) as Record<string, unknown>;
-    return {
+    const hintWords = Array.isArray(q.hint_words)
+      ? q.hint_words.filter((hw): hw is string => typeof hw === 'string' && hw.trim().length > 0)
+      : undefined;
+
+    return sanitizeForFirestore({
       q_id: asCleanString(q.q_id) ?? `p1-${idx + 1}`,
       thai_prompt:
         asCleanString(q.thai_prompt) ??
         asCleanString(q.prompt) ??
         asCleanString(q.question) ??
         '',
-      hint_words: Array.isArray(q.hint_words) ? (q.hint_words as string[]) : undefined,
-    };
+      ...(hintWords && hintWords.length > 0 ? { hint_words: hintWords } : {}),
+    });
   });
 
   const part2 = rawPart2.map((item, idx) => {
@@ -243,19 +385,22 @@ export function normalizeQuiz(raw: unknown, fallbackId = ''): WeeklyQuizPayload 
       const found = options.indexOf(q.answer);
       if (found !== -1) answerIndex = found;
     }
-    return {
+    const pinyinHint = asCleanString(q.pinyin_hint) ?? asCleanString(q.pinyin);
+    const meaningHint = asCleanString(q.meaning_hint) ?? asCleanString(q.meaning);
+
+    return sanitizeForFirestore({
       q_id: asCleanString(q.q_id) ?? `p2-${idx + 1}`,
       sentence_with_blank:
         asCleanString(q.sentence_with_blank) ??
         asCleanString(q.sentence) ??
         asCleanString(q.question) ??
         '',
-      pinyin_hint: asCleanString(q.pinyin_hint) ?? asCleanString(q.pinyin),
-      meaning_hint: asCleanString(q.meaning_hint) ?? asCleanString(q.meaning),
+      ...(pinyinHint ? { pinyin_hint: pinyinHint } : {}),
+      ...(meaningHint ? { meaning_hint: meaningHint } : {}),
       options,
       answer_index: answerIndex,
       explanation: asCleanString(q.explanation) ?? '',
-    };
+    });
   });
 
   const part3 = rawPart3.map((item, idx) => {
@@ -280,14 +425,7 @@ export function normalizeQuiz(raw: unknown, fallbackId = ''): WeeklyQuizPayload 
     const rawQuestion = q.question;
     const questionUnit: TextUnit =
       rawQuestion && typeof rawQuestion === 'object'
-        ? {
-            hanzi: asCleanString((rawQuestion as Record<string, unknown>).hanzi) ?? '',
-            pinyin: asCleanString((rawQuestion as Record<string, unknown>).pinyin) ?? '',
-            thai_reading:
-              asCleanString((rawQuestion as Record<string, unknown>).thai_reading) ?? '',
-            meaning:
-              asCleanString((rawQuestion as Record<string, unknown>).meaning) ?? '',
-          }
+        ? normalizeTextUnit(rawQuestion)
         : {
             hanzi: asCleanString(rawQuestion) ?? '',
             pinyin: asCleanString(q.pinyin) ?? '',
@@ -306,7 +444,7 @@ export function normalizeQuiz(raw: unknown, fallbackId = ''): WeeklyQuizPayload 
     asCleanString(obj.quiz_id) ??
     (fallbackId || `quiz-${new Date().toISOString().slice(0, 10)}`);
 
-  return {
+  return sanitizeForFirestore({
     schema_version: asCleanString(obj.schema_version) ?? '1.0',
     type: 'weekly_quiz',
     quiz_id: quizId,
@@ -323,7 +461,7 @@ export function normalizeQuiz(raw: unknown, fallbackId = ''): WeeklyQuizPayload 
       part3_contrast: part3,
       part4_roleplay_qa: part4,
     },
-  };
+  });
 }
 
 function checkTextUnit(obj: unknown, label: string, errors: string[]) {
@@ -331,7 +469,7 @@ function checkTextUnit(obj: unknown, label: string, errors: string[]) {
     errors.push(`${label} ต้องเป็นออบเจกต์ข้อมูลข้อความ`);
     return;
   }
-  const unit = obj as Partial<TextUnit>;
+  const unit = normalizeTextUnit(obj);
   if (!unit.hanzi) errors.push(`${label}.hanzi (อักษรจีน) หายไป`);
   if (!unit.pinyin) errors.push(`${label}.pinyin (พินอิน) หายไป`);
   if (!unit.thai_reading) errors.push(`${label}.thai_reading (คำอ่านไทย) หายไป`);
@@ -357,8 +495,8 @@ export function validateImportJson(
   const errors: string[] = [];
 
   if (parsed.type === 'lesson') {
-    if (!parsed.lesson_id || typeof parsed.lesson_id !== 'string') {
-      errors.push('ไม่พบ lesson_id (เช่น "2026-12-22")');
+    if (!asCleanString(parsed.lesson_id)) {
+      errors.push('ไม่พบ lesson_id (เช่น "2026-12-24")');
     }
     if (!Array.isArray(parsed.main_words) || parsed.main_words.length === 0) {
       errors.push('main_words ต้องมีคำศัพท์อย่างน้อย 1 คำ');
@@ -372,7 +510,7 @@ export function validateImportJson(
   }
 
   if (parsed.type === 'homework_patch') {
-    if (!parsed.lesson_id || typeof parsed.lesson_id !== 'string') {
+    if (!asCleanString(parsed.lesson_id)) {
       errors.push('ไม่พบ lesson_id ต้นทางสำหรับผูกการบ้าน');
     }
     if (!Array.isArray(parsed.sentences) || parsed.sentences.length === 0) {
@@ -383,11 +521,13 @@ export function validateImportJson(
       });
     }
     if (errors.length > 0) return { ok: false, errors };
-    return { ok: true, data: parsed as unknown as ImportPayload };
+    return { ok: true, data: normalizeHomeworkPatch(parsed) };
   }
 
   if (parsed.type === 'weekly_quiz') {
-    if (!parsed.quiz_id) errors.push('ไม่พบ quiz_id ของชุดข้อสอบ');
+    if (!asCleanString(parsed.quiz_id)) {
+      errors.push('ไม่พบ quiz_id ของชุดข้อสอบ');
+    }
     if (!parsed.parts || typeof parsed.parts !== 'object') {
       errors.push('ไม่พบโครงสร้างข้อสอบ (parts)');
     }

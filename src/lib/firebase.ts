@@ -20,8 +20,9 @@ const app = initializeApp(firebaseConfig);
 export const auth = getAuth(app);
 export const googleProvider = new GoogleAuthProvider();
 
-// เปิด Offline Cache อัตโนมัติ รองรับการเปิดหลายแท็บและใช้งานตอนเน็ตหลุด
+// เปิด ignoreUndefinedProperties กัน Firebase พังจากค่า undefined และเปิด Offline Cache
 export const db = initializeFirestore(app, {
+  ignoreUndefinedProperties: true,
   localCache: persistentLocalCache({
     tabManager: persistentMultipleTabManager(),
   }),
